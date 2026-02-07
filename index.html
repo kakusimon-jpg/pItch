@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>音高追踪 App</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body {
+            touch-action: manipulation;
+            overscroll-behavior: none;
+            user-select: none;
+        }
+        .visualizer-container {
+            height: 60px;
+            background: #000;
+            border-radius: 12px;
+            overflow: hidden;
+            border: 1px solid #1f2937;
+        }
+        .graph-container {
+            flex-grow: 1;
+            background: #050505;
+            border-radius: 16px;
+            position: relative;
+            border: 2px solid #111;
+            min-height: 300px;
+        }
+        .note-display {
+            font-size: 3.5rem;
+            font-weight: 900;
+            text-shadow: 0 0 25px rgba(16, 185, 129, 0.4);
+        }
+        canvas {
+            display: block;
+        }
+    </style>
+</head>
+<body class="bg-gray-950 text-white h-screen flex flex-col overflow-hidden">
+
+    <!-- 顶栏：核心状态显示 -->
+    <div class="p-4 bg-gray-900 border-b border-gray-800 flex flex-col items-center">
+        <div class="flex items-center gap-2 mb-1">
+            <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+            <h1 class="text-sm font-black text-emerald-500 uppercase tracking-widest">Pitch Tracker Mobile</h1>
+        </div>
+        
+        <div class="flex w-full items-baseline justify-around mt-2">
+            <div class="text-center">
+                <span class="text-[10px] text-gray-500 block uppercase">音名 (Note)</span>
+                <div id="note-text" class="note-display text-emerald-400 leading-none">--</div>
+            </div>
+            <div class="text-center">
+                <span class="text-[10px] text-gray-500 block uppercase">精确频率 (Hz)</span>
+                <div id="freq-text" class="text-xl font-mono text-gray-200 mt-2">0.0 <span class="text-xs">Hz</span></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 中间：音高追踪主图 (双侧刻度) -->
+    <div class="flex-grow p-3 flex flex-col gap-3 overflow-hidden">
+        <div class="graph-container">
+            <canvas id="pitch-graph" class="w-full h-full"></canvas>
+        </div>
+        
+        <!-- 底部波形实时反馈 -->
+        <div class="visualizer-container">
+            <canvas id="visualizer" class="w-full h-full"></canvas>
+        </div>
+    </div>
+
+    <!-- 底栏：操作控制 -->
+    <div class="p-4 bg-gray-900 border-t border-gray-800 pb-8">
+        <button id="start-btn" class="w-full py-4 bg-emerald-600 active:bg-emerald-700 text-white rounded-2xl font-black text-xl transition-colors flex items-center justify-center gap-3 shadow-xl">
+            <span id="btn-icon">▶</span>
+            <span id="btn-text">开始检测</span>
+        </button>
+        <p id="status-msg" class="text-center text-[10px] text-gray-600 mt-3 font-medium">
+            监测范围: G2 - C5 | 已开启环境杂音过滤
+        </p>
+    </div>
+
+    <script>
+        const noteText = document.getElementById('note-text');
+        const freqText = document.getElementById('freq-text');
+        const startBtn = document.getElementById('start-btn');
+        const btnText = document.getElementById('btn-text');
+        const btnIcon = document.getElementById('btn-icon');
+        const statusMsg = document.getElementById('status-msg');
+        
+        const waveCanvas = document.getElementById('visualizer');
+        const waveCtx = waveCanvas.getContext('2d');
+        const graphCanvas = document.getElementById('pitch-graph');
+        const graphCtx = graphCanvas.getContext('2d');
+
+        let audioContext;
+        let analyser;
+        let isRunning = false;
+        let buf = new Float32Array(2048);
+
+        const naturalNotesMapping = ["C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B"];
+        const pitchHistory = [];
+        const maxHistoryPoints = 120; // 适配手机屏幕宽度
+
+        // 垂直范围逻辑调整
+        // 目标范围: G2(43) 到 C5(72)
+        // 绘图范围设定为 42 到 73，为边缘标签留出垂直空间
+        const minMidi = 42; 
+        const maxMidi = 73; 
+        const LABEL_WIDTH = 38; 
+
+        async function initAudio() {
+            try {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    audio: { 
+                        echoCancellation: true, 
+                        noiseSuppression: true,
+                        autoGainControl: true 
+                    } 
+                });
+                const microphone = audioContext.createMediaStreamSource(stream);
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = 2048;
+                microphone.connect(analyser);
+                
+                isRunning = true;
+                btnText.innerText = "停止检测";
+                btnIcon.innerText = "■";
+                startBtn.classList.replace('bg-emerald-600', 'bg-red-700');
+                
+                updateLoop();
+            } catch (err) {
+                statusMsg.innerText = "错误：麦克风未授权或硬件不可用";
+            }
+        }
+
+        function autoCorrelate(buf, sampleRate) {
+            let SIZE = buf.length;
+            let rms = 0;
+            for (let i = 0; i < SIZE; i++) rms += buf[i] * buf[i];
+            rms = Math.sqrt(rms / SIZE);
+            if (rms < 0.02) return -1; // 底噪阈值
+
+            let r1 = 0, r2 = SIZE - 1, thres = 0.2;
+            for (let i = 0; i < SIZE / 2; i++) { if (Math.abs(buf[i]) < thres) { r1 = i; break; } }
+            for (let i = 1; i < SIZE / 2; i++) { if (Math.abs(buf[SIZE - i]) < thres) { r2 = SIZE - i; break; } }
+            buf = buf.slice(r1, r2);
+            SIZE = buf.length;
+
+            let c = new Float32Array(SIZE);
+            for (let i = 0; i < SIZE; i++) {
+                for (let j = 0; j < SIZE - i; j++) c[i] = c[i] + buf[j] * buf[j + i];
+            }
+
+            let d = 0;
+            while (c[d] > c[d + 1]) d++;
+            let maxval = -1, maxpos = -1;
+            for (let i = d; i < SIZE; i++) {
+                if (c[i] > maxval) { maxval = c[i]; maxpos = i; }
+            }
+            let T0 = maxpos;
+            let x1 = c[T0 - 1], x2 = c[T0], x3 = c[T0 + 1];
+            let a = (x1 + x3 - 2 * x2) / 2;
+            let b = (x3 - x1) / 2;
+            if (a) T0 = T0 - b / (2 * a);
+
+            const freq = sampleRate / T0;
+            // 过滤非人声音频段 (G2约98Hz, C5约523Hz)
+            if (freq < 90 || freq > 600) return -1;
+            return freq;
+        }
+
+        function updateLoop() {
+            if (!isRunning) return;
+
+            analyser.getFloatTimeDomainData(buf);
+            const ac = autoCorrelate(buf, audioContext.sampleRate);
+            let currentMidi = null;
+
+            if (ac !== -1) {
+                const noteNum = 12 * (Math.log(ac / 440) / Math.log(2));
+                const roundedMidi = Math.round(noteNum) + 69;
+                
+                if (roundedMidi >= 43 && roundedMidi <= 72) {
+                    const octave = Math.floor(roundedMidi / 12) - 1;
+                    const noteName = naturalNotesMapping[roundedMidi % 12];
+                    noteText.innerText = noteName + octave;
+                    freqText.innerText = ac.toFixed(1);
+                    currentMidi = roundedMidi; 
+                }
+            } else {
+                noteText.innerText = "--";
+                freqText.innerText = "0.0";
+                currentMidi = null;
+            }
+
+            pitchHistory.push(currentMidi);
+            if (pitchHistory.length > maxHistoryPoints) pitchHistory.shift();
+
+            drawWave();
+            drawPitchGraph();
+            requestAnimationFrame(updateLoop);
+        }
+
+        function drawWave() {
+            const dataArray = new Uint8Array(analyser.frequencyBinCount);
+            analyser.getByteTimeDomainData(dataArray);
+            waveCtx.fillStyle = '#000';
+            waveCtx.fillRect(0, 0, waveCanvas.width, waveCanvas.height);
+            waveCtx.lineWidth = 2;
+            waveCtx.strokeStyle = '#065f46';
+            waveCtx.beginPath();
+            const sliceWidth = waveCanvas.width / dataArray.length;
+            let x = 0;
+            for (let i = 0; i < dataArray.length; i++) {
+                const v = dataArray[i] / 128.0;
+                const y = v * waveCanvas.height / 2;
+                if (i === 0) waveCtx.moveTo(x, y);
+                else waveCtx.lineTo(x, y);
+                x += sliceWidth;
+            }
+            waveCtx.stroke();
+        }
+
+        function drawPitchGraph() {
+            graphCtx.clearRect(0, 0, graphCanvas.width, graphCanvas.height);
+            const range = maxMidi - minMidi;
+
+            // 1. 绘制背景刻度与两侧标注
+            for (let i = 0; i <= range; i++) {
+                const midiVal = i + minMidi;
+                const y = graphCanvas.height - (i / range) * graphCanvas.height;
+                const isNatural = [0, 2, 4, 5, 7, 9, 11].includes(midiVal % 12);
+
+                // 绘制横线
+                graphCtx.strokeStyle = isNatural ? '#111' : '#070707';
+                graphCtx.lineWidth = 1;
+                graphCtx.beginPath();
+                graphCtx.moveTo(LABEL_WIDTH, y);
+                graphCtx.lineTo(graphCanvas.width - LABEL_WIDTH, y);
+                graphCtx.stroke();
+                
+                // 绘制标签 (限定在 G2-C5 范围内的自然音)
+                if (isNatural && midiVal >= 43 && midiVal <= 72) {
+                    const name = naturalNotesMapping[midiVal % 12] + (Math.floor(midiVal / 12) - 1);
+                    
+                    // 标签背景块
+                    graphCtx.fillStyle = '#050505';
+                    graphCtx.fillRect(0, y - 9, LABEL_WIDTH, 18);
+                    graphCtx.fillRect(graphCanvas.width - LABEL_WIDTH, y - 9, LABEL_WIDTH, 18);
+
+                    // 绘制文字 (高对比度白色)
+                    graphCtx.fillStyle = '#ffffff';
+                    graphCtx.font = 'bold 11px "Courier New", monospace';
+                    graphCtx.textAlign = 'center';
+                    graphCtx.textBaseline = 'middle'; // 确保文字垂直居中在刻度线上
+                    graphCtx.fillText(name, LABEL_WIDTH / 2, y);
+                    graphCtx.fillText(name, graphCanvas.width - (LABEL_WIDTH / 2), y);
+                }
+            }
+
+            // 2. 绘制实时音高曲线 (加粗且发光)
+            graphCtx.shadowBlur = 12;
+            graphCtx.shadowColor = '#10b981';
+            graphCtx.strokeStyle = '#34d399';
+            graphCtx.lineWidth = 5;
+            graphCtx.lineJoin = 'round';
+            graphCtx.beginPath();
+
+            const drawableWidth = graphCanvas.width - (LABEL_WIDTH * 2);
+            const stepX = drawableWidth / maxHistoryPoints;
+
+            let firstPoint = true;
+            for (let i = 0; i < pitchHistory.length; i++) {
+                const midi = pitchHistory[i];
+                const x = LABEL_WIDTH + (i * stepX);
+                
+                if (midi === null) {
+                    firstPoint = true;
+                    continue;
+                }
+                
+                const y = graphCanvas.height - ((midi - minMidi) / range) * graphCanvas.height;
+                
+                if (firstPoint) {
+                    graphCtx.moveTo(x, y);
+                    firstPoint = false;
+                } else {
+                    graphCtx.lineTo(x, y);
+                }
+            }
+            graphCtx.stroke();
+            graphCtx.shadowBlur = 0; // 重置阴影
+        }
+
+        startBtn.addEventListener('click', () => {
+            if (!isRunning) initAudio();
+            else location.reload();
+        });
+
+        function resize() {
+            [waveCanvas, graphCanvas].forEach(c => {
+                c.width = c.clientWidth;
+                c.height = c.clientHeight;
+            });
+            if (isRunning) drawPitchGraph();
+        }
+        window.onresize = resize;
+        resize();
+        
+        // 初始状态下也画一次背景
+        window.onload = () => {
+            resize();
+            drawPitchGraph(); 
+        };
+    </script>
+</body>
+</html>
